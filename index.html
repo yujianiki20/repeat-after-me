@@ -7,6 +7,7 @@
 </style><main><h1>Repeat after me</h1>
 <section id="stage"><small id="status" role="status">準備完了</small><p id="phrase"></p><p id="translation"></p><small><label for="waitProgress">復唱時間</label></small><progress id="waitProgress" value="0" max="1"></progress><small><label for="seek">問題位置 <output id="position"></output></label></small><input id="seek" type="range" min="1" step="1" value="1"><div class="nav"><button id="prev" aria-label="前の問題" title="前の問題（←）">&lt;</button><button id="next" aria-label="次の問題" title="次の問題（→）">&gt;</button></div><div class="controls"><button id="play" aria-label="再生" title="再生（Space）">▶</button> <button id="star" aria-label="この英文にスター" aria-pressed="false" title="この英文にスター">☆</button> <button id="listen" disabled aria-label="今の英文をもう一度聞く" title="一時停止中に今の英文をもう一度聞く">🔊</button> <button id="stop" disabled>終了</button></div></section>
 <section><label><input id="en" type="checkbox" checked>原文表示</label><label><input id="ja" type="checkbox" checked>訳文表示</label><label><input id="auto" type="checkbox">訳がない文を自動翻訳</label><br><label>自動翻訳の原文言語 <select id="sourceLang"></select></label><label>翻訳先 <select id="targetLang"></select></label><label>YouGlishの検索言語 <select id="linkLang"></select></label><small>自動翻訳をオンにすると、表示する原文を MyMemory に送信する。</small></section>
+<details><summary>音声を保存</summary><p>選択中の1文を読み上げ、このタブの音声からWAVを作成する。共有画面でこのタブを選び、「タブの音声を共有」をオンにしてね。</p><button id="exportVoice" type="button">現在の1文を録音</button> <a id="downloadVoice" hidden>WAVをダウンロード</a><small id="exportStatus" role="status"></small></details>
 <details open><summary>再生設定</summary><label>読み上げ音声 <select id="voice"></select></label> <button type="button" id="refreshVoices">音声を再取得</button><label>速度 <input id="rate" type="number" min=".5" max="2" step=".1" value="1"> 倍</label><br>
 <label>復唱の無音 <select id="mode"><option value="relative">発話時間に連動</option><option value="fixed">秒数固定</option></select></label><span id="relative"><label>発話時間 × <input id="factor" type="number" value="1.5" min="0" max="10" step=".1"></label><label>＋ <input id="extra" type="number" value="1" min="0" max="60" step=".1"> 秒</label></span><label id="fixed" style="display:none"><input id="seconds" type="number" value="4" min="0" max="120" step=".1"> 秒</label><br><label>各フレーズ <input id="repeat" type="number" min="1" max="30" value="1"> 回</label><label><input id="shuffle" type="checkbox">シャッフル</label><label><input id="starOnly" type="checkbox">★付きだけ再生</label><label><input id="cue" type="checkbox" checked>次の再生前に合図音</label><label><input id="repeatCue" type="checkbox" checked>復唱開始時に合図音</label></details>
 <details open><summary>教材を読み込む</summary><p>TXT は原文を1行に1文。CSV は1列目に原文、2列目に訳文（省略可）。UTF-8 対応。</p><input id="file" type="file" accept=".csv,.txt"><p>またはテキストを貼り付け</p><textarea id="source" aria-label="教材テキスト"></textarea><select id="format"><option>TXT</option><option>CSV</option></select> <button id="apply">教材に反映</button> <button type="button" id="clearSource">入力欄をクリア</button><small id="notice" role="status"></small></details></main>
@@ -131,6 +132,7 @@ function showWaitProgress(seconds){
 let playback='idle';
 function setPlayback(state){
  playback=state;
+ updateExportButton();
  const action=state==='playing'?'一時停止':state==='paused'?'再開':'再生';
  el('play').textContent=state==='playing'?'Ⅱ':'▶';
  el('play').title=action+'（Space）';
@@ -226,6 +228,7 @@ function startPhrase(ticket){
  if(!document.hidden)requestAnimationFrame(()=>requestAnimationFrame(once));
 }
 function halt(message,state='idle'){
+ cancelExport();
  version++;
  stopRepeatSound();
  clearTimeout(timer);
@@ -319,6 +322,7 @@ el('seek').onchange=()=>seekTo(Number(el('seek').value)-1);
 el('prev').onclick=()=>seekTo(pos-1);
 el('next').onclick=()=>seekTo(pos+1);
 el('play').onclick=()=>{
+ cancelExport();
  if(playback==='playing'){halt('一時停止中','paused');return}
  if(!synth){halt('このブラウザでは音声合成を利用できない。');return}
  enableAudio();
@@ -338,10 +342,104 @@ document.addEventListener('keydown',event=>{
 });
 el('listen').onclick=()=>{
  if(playback!=='paused')return;
+ cancelExport();
  synth.cancel();
  utterance=currentSpeech();
  synth.speak(utterance);
 };
+// SpeechSynthesis exposes playback events, but no PCM samples. Capture only
+// the tab the user authorizes, then encode the recorded audio as mono PCM WAV.
+let exportJob=null,downloadUrl='';
+const canExport=Boolean(navigator.mediaDevices?.getDisplayMedia && window.MediaRecorder &&
+ (window.AudioContext||window.webkitAudioContext) && synth);
+const captureId=globalThis.crypto?.randomUUID?.();
+if(captureId){
+ try{navigator.mediaDevices?.setCaptureHandleConfig?.({handle:captureId,permittedOrigins:[location.origin]})}catch{}
+}
+function updateExportButton(){
+ el('exportVoice').disabled=!canExport||playback==='playing';
+ el('exportVoice').textContent=exportJob?'録音をキャンセル':'現在の1文を録音';
+}
+function stopTracks(stream){stream?.getTracks().forEach(track=>track.stop())}
+function endExport(job,message){
+ if(exportJob!==job)return;
+ exportJob=null;
+ clearTimeout(job.timeout);
+ if(job.recorder?.state==='recording')job.recorder.stop();
+ stopTracks(job.stream);
+ if(job.speech){job.speech.onend=null;job.speech.onerror=null;synth.cancel()}
+ job.context?.close().catch(()=>{});
+ el('exportStatus').textContent=message;
+ updateExportButton();
+}
+function cancelExport(){
+ if(exportJob)endExport(exportJob,'録音をキャンセルした。');
+}
+function waveFile(buffer){
+ const samples=buffer.getChannelData(0),data=new ArrayBuffer(44+samples.length*2);
+ const view=new DataView(data);
+ function label(offset,text){for(let i=0;i<text.length;i++)view.setUint8(offset+i,text.charCodeAt(i))}
+ label(0,'RIFF');view.setUint32(4,data.byteLength-8,true);label(8,'WAVE');label(12,'fmt ');
+ view.setUint32(16,16,true);view.setUint16(20,1,true);view.setUint16(22,1,true);
+ view.setUint32(24,buffer.sampleRate,true);view.setUint32(28,buffer.sampleRate*2,true);
+ view.setUint16(32,2,true);view.setUint16(34,16,true);label(36,'data');view.setUint32(40,data.byteLength-44,true);
+ let peak=0;
+ for(let i=0;i<samples.length;i++){
+  const value=Math.max(-1,Math.min(1,samples[i]));
+  peak=Math.max(peak,Math.abs(value));
+  view.setInt16(44+i*2,Math.round(value*(value<0?32768:32767)),true);
+ }
+ if(peak<0.0001)throw Error('音声が無音だった。この声はタブ録音に含まれない可能性がある。');
+ return new Blob([data],{type:'audio/wav'});
+}
+async function exportPhrase(){
+ if(exportJob){cancelExport();return}
+ const job=exportJob={};
+ updateExportButton();
+ el('downloadVoice').hidden=true;
+ el('exportStatus').textContent='このタブとタブ音声を選択してね。';
+ try{
+  const stream=await navigator.mediaDevices.getDisplayMedia({video:{displaySurface:'browser'},audio:true,
+   preferCurrentTab:true,selfBrowserSurface:'include',systemAudio:'exclude'});
+  if(exportJob!==job){stopTracks(stream);return}
+  job.stream=stream;
+  const video=stream.getVideoTracks()[0];
+  if(video?.getSettings().displaySurface!=='browser'||(captureId&&video.getCaptureHandle&&video.getCaptureHandle()?.handle!==captureId))
+   throw Error('共有画面で Repeat after me のタブを選んでね。');
+  const tracks=stream.getAudioTracks();
+  if(!tracks.length)throw Error('音声を取得できなかった。「タブの音声を共有」をオンにしてね。');
+  const context=job.context=new (window.AudioContext||window.webkitAudioContext)();
+  const recorder=job.recorder=new MediaRecorder(new MediaStream(tracks));
+  const chunks=[];
+  const filename='phrase-'+(current+1)+'.wav';
+  recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+  recorder.onerror=()=>endExport(job,'録音に失敗した。');
+  for(const track of stream.getTracks())track.onended=()=>endExport(job,'共有を終了した。');
+  recorder.onstop=async()=>{
+   if(exportJob!==job)return;
+   stopTracks(stream);
+   try{
+    const bytes=await new Blob(chunks,{type:recorder.mimeType}).arrayBuffer();
+    const decoded=await context.decodeAudioData(bytes);
+    if(exportJob!==job)return;
+    const wav=waveFile(decoded);
+    if(downloadUrl)URL.revokeObjectURL(downloadUrl);
+    const link=el('downloadVoice');
+    link.href=downloadUrl=URL.createObjectURL(wav);
+    link.download=filename;link.hidden=false;
+    endExport(job,'録音完了。WAVを保存できる。');
+   }catch(error){endExport(job,error.message||'録音データを変換できなかった。')}
+  };
+  const speech=job.speech=currentSpeech();
+  el('exportStatus').textContent='録音中…';
+  speech.onerror=()=>endExport(job,'読み上げに失敗した。');
+  speech.onend=()=>{if(exportJob===job)job.timeout=setTimeout(()=>{if(recorder.state==='recording')recorder.stop()},300)};
+  synth.cancel();recorder.start();synth.speak(speech);
+ }catch(error){endExport(job,error.name==='NotAllowedError'?'タブ音声の共有が許可されなかった。':error.message)}
+}
+el('exportVoice').onclick=exportPhrase;
+updateExportButton();
+if(!canExport)el('exportStatus').textContent='このブラウザはタブ音声の録音に非対応。PC版Chromeなどで開いてね。';
 el('stop').onclick=()=>releaseOrder('練習終了');
 const storageKey='repeat-after-me.playback.v1';
 const settingIds=['voice','rate','mode','factor','extra','seconds','repeat','shuffle','starOnly','cue','repeatCue','en','ja','auto','sourceLang','targetLang','linkLang'];
