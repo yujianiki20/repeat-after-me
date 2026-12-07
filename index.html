@@ -27,7 +27,12 @@ aside{position:sticky;top:16px;min-width:0}
 #lessonList .mark[aria-pressed=true]{color:#966300}
 #drawerOpen,#drawerClose,#drawerShade{display:none}
 @media(max-width:740px){
- .workspace{display:block;padding:16px 12px}
+ html,body{overflow-x:clip;overscroll-behavior-x:none}
+ .workspace{display:block;padding:16px 12px;overflow-wrap:anywhere}
+ main label{max-width:100%;margin-right:0}
+ main input,main select{max-width:100%;min-width:0}
+ #lessonSidebar,#lessonList{touch-action:pan-y pinch-zoom}
+ body.drawer-open #lessonSidebar.dragging{transform:translateX(var(--swipe-offset));transition:none}
  .workspace h1{padding-left:46px}
  #drawerOpen{display:block;position:fixed;left:0;top:18px;z-index:2;width:44px;height:44px;border-radius:0 10px 10px 0;background:#173f38;color:white}
  #lessonSidebar{position:fixed;inset:0 auto 0 0;z-index:5;width:min(340px,86vw);background:white;transform:translateX(-100%);visibility:hidden;transition:transform .2s ease,visibility 0s linear .2s}
@@ -73,6 +78,7 @@ let marksBySentence=new Map();
 const narrowScreen=matchMedia('(max-width:740px)');
 const sidebar=el('lessonSidebar'),opener=el('drawerOpen');
 function setDrawer(open,restoreFocus=true){
+ clearSwipe();
  const narrow=narrowScreen.matches;
  open=narrow&&open;
  document.body.classList.toggle('drawer-open',open);
@@ -98,6 +104,40 @@ function syncDrawer(){
  }else summary.removeAttribute('tabindex');
  setDrawer(false,false);
 }
+let swipe=null;
+function clearSwipe(){
+ swipe=null;
+ sidebar.classList.remove('dragging');
+ sidebar.style.removeProperty('--swipe-offset');
+}
+sidebar.addEventListener('touchstart',event=>{
+ clearSwipe();
+ if(!narrowScreen.matches||sidebar.inert||event.touches.length!==1)return;
+ const finger=event.touches[0];
+ swipe={x:finger.clientX,y:finger.clientY,dragging:false};
+},{passive:true});
+sidebar.addEventListener('touchmove',event=>{
+ if(!swipe)return;
+ if(event.touches.length!==1){clearSwipe();return}
+ const finger=event.touches[0];
+ const left=swipe.x-finger.clientX,vertical=Math.abs(finger.clientY-swipe.y);
+ if(!swipe.dragging){
+  if(Math.max(Math.abs(left),vertical)<10)return;
+  if(left<=vertical*1.25){clearSwipe();return}
+  swipe.dragging=true;
+  sidebar.classList.add('dragging');
+ }
+ if(event.cancelable)event.preventDefault();
+ sidebar.style.setProperty('--swipe-offset',-Math.max(0,left)+'px');
+},{passive:false});
+sidebar.addEventListener('touchend',event=>{
+ if(!swipe?.dragging){clearSwipe();return}
+ const left=swipe.x-event.changedTouches[0].clientX;
+ if(event.cancelable)event.preventDefault();
+ clearSwipe();
+ if(left>=48)setDrawer(false);
+},{passive:false});
+sidebar.addEventListener('touchcancel',clearSwipe,{passive:true});
 opener.onclick=()=>setDrawer(true);
 el('drawerClose').onclick=el('drawerShade').onclick=()=>setDrawer(false);
 narrowScreen.addEventListener('change',syncDrawer);
